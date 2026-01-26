@@ -1,50 +1,34 @@
 from typing import Any
 from pydantic import BaseModel, HttpUrl, ValidationError
 from a2a.server.tasks import TaskUpdater
-from a2a.types import Message, TaskState, Part, TextPart, DataPart
+from a2a.types import Message, TaskState, Part, DataPart
 from a2a.utils import get_message_text, new_agent_text_message
-
 from messenger import Messenger
+from test_topics import STANDARD_TEST, QUICK_TEST, FULL_TEST
+from ground_truth import calculate_accuracy, get_ground_truth
+import time
+import json
 
 
 class EvalRequest(BaseModel):
-    """Request format sent by the AgentBeats platform to green agents."""
-    participants: dict[str, HttpUrl] # role -> agent URL
+    participants: dict[str, HttpUrl]
     config: dict[str, Any]
 
 
 class Agent:
-    # Fill in: list of required participant roles, e.g. ["pro_debater", "con_debater"]
-    required_roles: list[str] = []
-    # Fill in: list of required config keys, e.g. ["topic", "num_rounds"]
+    required_roles: list[str] = ["agent"]
     required_config_keys: list[str] = []
 
     def __init__(self):
         self.messenger = Messenger()
-        # Initialize other state here
 
     def validate_request(self, request: EvalRequest) -> tuple[bool, str]:
         missing_roles = set(self.required_roles) - set(request.participants.keys())
         if missing_roles:
             return False, f"Missing roles: {missing_roles}"
-
-        missing_config_keys = set(self.required_config_keys) - set(request.config.keys())
-        if missing_config_keys:
-            return False, f"Missing config keys: {missing_config_keys}"
-
-        # Add additional request validation here
-
         return True, "ok"
 
     async def run(self, message: Message, updater: TaskUpdater) -> None:
-        """Implement your agent logic here.
-
-        Args:
-            message: The incoming message
-            updater: Report progress (update_status) and results (add_artifact)
-
-        Use self.messenger.talk_to_agent(message, url) to call other agents.
-        """
         input_text = get_message_text(message)
 
         try:
@@ -57,19 +41,151 @@ class Agent:
             await updater.reject(new_agent_text_message(f"Invalid request: {e}"))
             return
 
-        # Replace example code below with your agent logic
-        # Use request.participants to get participant agent URLs by role
-        # Use request.config for assessment parameters
+        purple_url = str(request.participants["agent"])
+
+        num_tasks = request.config.get("num_tasks", 10)
+        test_suite = request.config.get("test_suite", "standard")
+
+        if test_suite == "quick":
+            test_cases = QUICK_TEST
+        elif test_suite == "full":
+            test_cases = FULL_TEST
+        else:
+            test_cases = STANDARD_TEST
+
+        test_cases = test_cases[:num_tasks]
 
         await updater.update_status(
-            TaskState.working, new_agent_text_message("Thinking...")
+            TaskState.working,
+            new_agent_text_message(
+                f"Starting assessment with {len(test_cases)} test cases"
+            ),
         )
+
+        results = []
+        start_time = time.time()
+
+        for i, test_case in enumerate(test_cases, 1):
+            topic = test_case["topic"]
+            expected = test_case["expected_sentiment"]
+
+            await updater.update_status(
+                TaskState.working,
+                new_agent_text_message(f"[{i}/{len(test_cases)}] Testing: {topic}"),
+            )
+
+            try:
+                task_start = time.time()
+                response = await self.messenger.talk_to_agent(
+                    message=f"Analyze sentiment for: {topic}",
+                    url=purple_url,
+                    new_conversation=True,
+                    timeout=120,
+                )
+                task_elapsed = time.time() - task_start
+
+                result = json.loads(response)
+                actual = result.get("sentiment", "unknown")
+                confidence = result.get("confidence", 0.0)
+                sources = result.get("sources_analyzed", 0)
+
+                accuracy_score = calculate_accuracy(actual, topic)
+                correct = actual == expected
+                gt = get_ground_truth(topic)
+
+                results.append(
+                    {
+                        "topic": topic,
+                        "expected": expected,
+                        "actual": actual,
+                        "correct": correct,
+                        "score": accuracy_score,
+                        "confidence": confidence,
+                        "sources": sources,
+                        "category": test_case.get("category", "unknown"),
+                        "difficulty": test_case.get("difficulty", "medium"),
+                        "gt_confidence": gt.get("confidence", 0.0),
+                        "time_taken": task_elapsed,
+                    }
+                )
+
+                status = "✓" if correct else "✗"
+                await updater.update_status(
+                    TaskState.working,
+                    new_agent_text_message(
+                        f"  {status} {actual} (conf: {confidence:.0%}, score: {accuracy_score:.2f})"
+                    ),
+                )
+
+            except Exception as e:
+                await updater.update_status(
+                    TaskState.working, new_agent_text_message(f"  Error: {str(e)}")
+                )
+                results.append(
+                    {
+                        "topic": topic,
+                        "expected": expected,
+                        "actual": "error",
+                        "correct": False,
+                        "score": 0.0,
+                        "error": str(e),
+                        "time_taken": 0.0,
+                    }
+                )
+
+        elapsed = time.time() - start_time
+
+        total = len(results)
+        correct_count = sum(1 for r in results if r.get("correct", False))
+        total_score = sum(r["score"] for r in results)
+
+        by_category = {}
+        for r in results:
+            cat = r.get("category", "unknown")
+            if cat not in by_category:
+                by_category[cat] = {"total": 0, "correct": 0, "scores": []}
+            by_category[cat]["total"] += 1
+            if r.get("correct"):
+                by_category[cat]["correct"] += 1
+            by_category[cat]["scores"].append(r["score"])
+
+        category_stats = {
+            cat: {
+                "accuracy": data["correct"] / data["total"],
+                "average_score": sum(data["scores"]) / len(data["scores"]),
+                "total": data["total"],
+            }
+            for cat, data in by_category.items()
+        }
+
+        summary = {
+            "total_tests": total,
+            "correct": correct_count,
+            "accuracy": correct_count / total if total > 0 else 0,
+            "average_score": total_score / total if total > 0 else 0,
+            "total_time": elapsed,
+            "pass_rate": correct_count / total if total > 0 else 0,
+        }
+
+        await updater.update_status(
+            TaskState.working,
+            new_agent_text_message(
+                f"Complete: {correct_count}/{total} correct ({summary['accuracy']:.1%})"
+            ),
+        )
+
+        agentbeats_result = {
+            "pass_rate": summary["pass_rate"],
+            "time_used": summary["total_time"] / total if total > 0 else 0,
+            "max_score": 1.0,
+            "details": {
+                "summary": summary,
+                "by_category": category_stats,
+                "results": results,
+            },
+        }
+
         await updater.add_artifact(
-            parts=[
-                Part(root=TextPart(text="The agent performed well.")),
-                Part(root=DataPart(data={
-                    # structured assessment results
-                }))
-            ],
-            name="Result",
+            parts=[Part(root=DataPart(data=agentbeats_result))],
+            name="Evaluation Results",
         )
